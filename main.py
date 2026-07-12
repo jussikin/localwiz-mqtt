@@ -54,6 +54,29 @@ def get_broadcast_addresses():
         return [addr.strip() for addr in env_addresses.split(',')]
     return default_addresses
 
+def _normalize_mac(mac: str) -> str:
+    """Normalize a MAC address to lowercase without separators (matches light registry keys)."""
+    return mac.replace(':', '').strip().lower()
+
+def get_light_groups():
+    """Get light group definitions from environment variables.
+
+    Any env var named GROUP_<NAME>=mac,mac,... defines a group. The group name is
+    the part after GROUP_, lowercased; members are normalized MACs (colons optional).
+    Returns a dict mapping group name -> list of member MACs.
+    """
+    groups = {}
+    for key, value in os.environ.items():
+        if not key.startswith('GROUP_'):
+            continue
+        name = key[len('GROUP_'):].strip().lower()
+        if not name or not value:
+            continue
+        members = [_normalize_mac(m) for m in value.split(',') if m.strip()]
+        if members:
+            groups[name] = members
+    return groups
+
 @dataclass
 class LightInfo:
     ip: str
@@ -118,6 +141,12 @@ class MQTTClient:
         self.discovery_topic = f"{self.base_topic}/discovery"
         self.connected = False
         self.lights = {}  # Store light information by MAC
+        self.groups = get_light_groups()  # group name -> list of member MACs
+        if self.groups:
+            for name, members in self.groups.items():
+                logger.info(f"Loaded light group '{name}' with {len(members)} member(s): {', '.join(members)}")
+        else:
+            logger.info("No light groups configured (define GROUP_<NAME>=mac,mac in .env)")
         self.loop = asyncio.new_event_loop()
         self._task = None
         self._stop_event = asyncio.Event()
@@ -168,10 +197,13 @@ class MQTTClient:
             logger.info("Successfully connected to MQTT broker")
             # Subscribe to command topics
             command_topic = f"{self.base_topic}/+/set/#"  # Subscribe to all set commands
-            logger.debug(f"Subscribing to command topic: {command_topic}")
+            group_command_topic = f"{self.base_topic}/groups/+/set/#"  # Group set commands
+            logger.debug(f"Subscribing to command topics: {command_topic}, {group_command_topic}")
             try:
                 result = client.subscribe(command_topic, qos=1)
                 logger.debug(f"Subscription result: {result}")
+                group_result = client.subscribe(group_command_topic, qos=1)
+                logger.debug(f"Group subscription result: {group_result}")
             except Exception as e:
                 logger.error(f"Failed to subscribe to command topic: {e}")
         else:
@@ -199,8 +231,11 @@ class MQTTClient:
                 try:
                     json_payload = json.loads(payload)
                     logger.debug("  JSON Parsed:")
-                    for k, v in json_payload.items():
-                        logger.debug(f"    {k}: {v}")
+                    if isinstance(json_payload, dict):
+                        for k, v in json_payload.items():
+                            logger.debug(f"    {k}: {v}")
+                    else:
+                        logger.debug(f"    {json_payload}")
                 except json.JSONDecodeError:
                     logger.debug("  Payload is not valid JSON")
             except UnicodeDecodeError:
@@ -220,48 +255,67 @@ class MQTTClient:
             # Extract MAC address and command from topic
             parts = topic.split('/')
             if len(parts) >= 4 and parts[-2] == 'set' and parts[-1] == 'command':
-                mac = parts[-3]  # Extract MAC from topic
-                logger.debug(f"Command for light {mac}")
-                
                 # Get payload as string
                 try:
                     payload_str = payload.decode('utf-8').strip().upper()
                     logger.debug(f"Command: {payload_str}")
-                    
-                    # Check if we know about this light
-                    if mac not in self.lights:
-                        logger.error(f"Unknown light with MAC: {mac}")
-                        return
-                        
-                    light_info = self.lights[mac]
-                    
-                    # Run the coroutine in the event loop
-                    async def _run_control():
-                        try:
-                            if payload_str in ['ON', 'OFF']:
-                                await self._control_light(light_info.ip, 'on' if payload_str == 'ON' else 'off')
-                                logger.info(f"Turned light {mac} {payload_str}")
-                            elif payload_str.isdigit():
-                                brightness = int(payload_str)
-                                if 0 <= brightness <= 255:
-                                    await self._control_light(light_info.ip, 'brightness', brightness=brightness)
-                                    logger.info(f"Set brightness for light {mac} to {brightness}")
-                                else:
-                                    logger.error(f"Brightness {brightness} out of range (0-255)")
-                            else:
-                                logger.error(f"Unsupported command: {payload_str}")
-                        except Exception as e:
-                            logger.error(f"Error in control task: {e}", exc_info=True)
-                    
-                    # Schedule the coroutine to run in the event loop
-                    asyncio.run_coroutine_threadsafe(_run_control(), self.loop)
-                        
                 except UnicodeDecodeError:
                     logger.debug(f"Binary payload: {payload}")
                     return
                 except Exception as e:
                     logger.error(f"Error processing payload: {e}", exc_info=True)
                     return
+
+                # Determine the target lights: a single light or a group of lights.
+                # Group commands look like {base}/groups/{name}/set/command.
+                if len(parts) >= 5 and parts[-4] == 'groups':
+                    group_name = parts[-3]
+                    logger.debug(f"Command for group {group_name}")
+                    if group_name not in self.groups:
+                        logger.error(f"Unknown group: {group_name}")
+                        return
+                    targets = []
+                    for member_mac in self.groups[group_name]:
+                        if member_mac in self.lights:
+                            targets.append((member_mac, self.lights[member_mac].ip))
+                        else:
+                            logger.warning(f"Group '{group_name}' member {member_mac} not discovered yet; skipping")
+                    if not targets:
+                        logger.error(f"No discovered members to control in group '{group_name}'")
+                        return
+                    label = f"group '{group_name}'"
+                else:
+                    mac = parts[-3]  # Extract MAC from topic
+                    logger.debug(f"Command for light {mac}")
+                    # Check if we know about this light
+                    if mac not in self.lights:
+                        logger.error(f"Unknown light with MAC: {mac}")
+                        return
+                    targets = [(mac, self.lights[mac].ip)]
+                    label = f"light {mac}"
+
+                # Run the coroutine in the event loop, applying the command to every target
+                async def _run_control():
+                    try:
+                        if payload_str in ['ON', 'OFF']:
+                            for target_mac, target_ip in targets:
+                                await self._control_light(target_ip, 'on' if payload_str == 'ON' else 'off')
+                            logger.info(f"Turned {label} {payload_str}")
+                        elif payload_str.isdigit():
+                            brightness = int(payload_str)
+                            if 0 <= brightness <= 255:
+                                for target_mac, target_ip in targets:
+                                    await self._control_light(target_ip, 'brightness', brightness=brightness)
+                                logger.info(f"Set brightness for {label} to {brightness}")
+                            else:
+                                logger.error(f"Brightness {brightness} out of range (0-255)")
+                        else:
+                            logger.error(f"Unsupported command: {payload_str}")
+                    except Exception as e:
+                        logger.error(f"Error in control task: {e}", exc_info=True)
+
+                # Schedule the coroutine to run in the event loop
+                asyncio.run_coroutine_threadsafe(_run_control(), self.loop)
             else:
                 logger.debug(f"Unsupported topic format: {topic}")
             
@@ -371,7 +425,10 @@ class MQTTClient:
                     
                 except Exception as e:
                     print(f"❌ Error publishing light {light.mac}: {e}")
-                    
+
+            # Publish aggregated status for each configured group
+            self._publish_groups()
+
             print(f"\n✅ Finished publishing light data ({connected_lights}/{len(self.lights)} connected)")
             
         except Exception as e:
@@ -425,6 +482,60 @@ class MQTTClient:
                     
         except Exception as e:
             print(f"❌ Error in _publish_individual_states: {e}")
+
+    def _publish_groups(self) -> None:
+        """Publish aggregated status for each configured light group.
+
+        A group is ON if any member is on; its brightness is the average brightness
+        of the members that are currently on. Uses the accumulated light registry so
+        members are included even if they were not in the latest discovery batch.
+        """
+        if not self.groups or not self.client.is_connected():
+            return
+
+        for name, members in self.groups.items():
+            try:
+                member_lights = [self.lights[m] for m in members if m in self.lights]
+                members_online = sum(1 for l in member_lights if l.connected)
+                on_lights = [l for l in member_lights if l.connected and l.state]
+                members_on = len(on_lights)
+                group_on = members_on > 0
+
+                if on_lights:
+                    brightness = round(
+                        sum((l.brightness or 0) for l in on_lights) / len(on_lights)
+                    )
+                else:
+                    brightness = 0
+
+                group_topic = f"{self.base_topic}/groups/{name}"
+                group_dict = {
+                    "state": "ON" if group_on else "OFF",
+                    "brightness": brightness,
+                    "members_total": len(members),
+                    "members_online": members_online,
+                    "members_on": members_on,
+                    "connected": members_online > 0,
+                    "status": "online" if members_online > 0 else "offline",
+                }
+
+                self.client.publish(
+                    group_topic,
+                    json.dumps(group_dict, default=str),
+                    qos=1,
+                    retain=True,
+                )
+                # Individual sub-topics, mirroring per-light publishing
+                self.client.publish(f"{group_topic}/state", group_dict["state"], qos=1, retain=True)
+                self.client.publish(f"{group_topic}/brightness", brightness, qos=1, retain=True)
+                self.client.publish(
+                    f"{group_topic}/connected",
+                    "online" if members_online > 0 else "offline",
+                    qos=1,
+                    retain=True,
+                )
+            except Exception as e:
+                print(f"❌ Error publishing group {name}: {e}")
 
 async def discover_lights(previous_lights: Dict[str, LightInfo] = None) -> List[LightInfo]:
     print("Scanning for WiZ lights...")

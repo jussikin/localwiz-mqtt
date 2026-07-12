@@ -7,6 +7,7 @@ A bridge between WiZ smart lights and MQTT, enabling local control and integrati
 - 🏠 Local control of WiZ smart lights without cloud dependency
 - 🔄 Automatic discovery of WiZ lights on your network
 - 🌐 MQTT integration for use with Home Assistant and other smart home systems
+- 💡 Light groups — control several lights as one and get an aggregated group status
 - 🐳 Docker and Docker Compose support for easy deployment
 - 🔄 Periodic rediscovery of lights to handle network changes
 - 🔒 Secure MQTT authentication support
@@ -104,6 +105,8 @@ The bridge uses the following MQTT topic structure:
 - `{MQTT_TOPIC}/{MAC_ADDRESS}/state` - Current state of the light
 - `{MQTT_TOPIC}/{MAC_ADDRESS}/set/command` - Send commands to the light
 
+Multiple lights can also be controlled together as a group — see [Light Groups](#light-groups).
+
 ### Commands
 
 Send one of the following commands to the `.../set/command` topic:
@@ -111,6 +114,58 @@ Send one of the following commands to the `.../set/command` topic:
 - `ON` - Turn the light on
 - `OFF` - Turn the light off
 - `0-255` - Set brightness (0-255)
+
+## Light Groups
+
+You can control several lights as a single unit. Define groups in `.env` using
+`GROUP_<NAME>=mac,mac,...` — members are MAC addresses (colons optional), and the group
+name becomes lowercase in the topics. For example:
+
+```ini
+# .env
+GROUP_LIVINGROOM=a8bb50aabbcc,a8bb50ddeeff
+GROUP_KITCHEN=a8bb50112233
+```
+
+### Group topics
+
+Each group gets its own set of topics under `{MQTT_TOPIC}/groups/{name}`:
+
+| Topic | Direction | Payload |
+| --- | --- | --- |
+| `{MQTT_TOPIC}/groups/{name}` | published | Aggregated status JSON — `state`, `brightness`, `members_total`, `members_online`, `members_on`, `connected`, `status` |
+| `{MQTT_TOPIC}/groups/{name}/state` | published | `ON` if **any** member is on, otherwise `OFF` |
+| `{MQTT_TOPIC}/groups/{name}/brightness` | published | Average brightness of the members that are on |
+| `{MQTT_TOPIC}/groups/{name}/connected` | published | `online` if any member is reachable, otherwise `offline` |
+| `{MQTT_TOPIC}/groups/{name}/set/command` | subscribed | `ON` / `OFF` / `0-255` — applied to **every** member |
+
+### How aggregation works
+
+- **State** — the group is `ON` if at least one member is on (`any-on`).
+- **Brightness** — the average brightness across the members that are currently on.
+
+### Example
+
+Given `GROUP_LIVINGROOM=a8bb50aabbcc,a8bb50ddeeff` and `MQTT_TOPIC=wiz/lights`:
+
+```bash
+# Turn the whole group on
+mosquitto_pub -h <broker> -t 'wiz/lights/groups/livingroom/set/command' -m ON
+
+# Dim the whole group
+mosquitto_pub -h <broker> -t 'wiz/lights/groups/livingroom/set/command' -m 128
+
+# Turn the whole group off
+mosquitto_pub -h <broker> -t 'wiz/lights/groups/livingroom/set/command' -m OFF
+
+# Watch the aggregated status
+mosquitto_sub -h <broker> -t 'wiz/lights/groups/livingroom/#' -v
+```
+
+> **Note:** Commands take effect on the lights immediately, but the published group
+> status is recomputed on the next discovery cycle (see `DISCOVERY_INTERVAL`), so the
+> `state`/`brightness` topics may lag by up to one interval before they reflect a change.
+> Members that haven't been discovered yet are skipped for that command.
 
 ## Home Assistant Integration
 

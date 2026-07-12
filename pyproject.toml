@@ -5,7 +5,10 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "pywizlight>=0.6.2",
+    # Pinned: pywizlight 0.6.5 changed updateState() to return a list instead of a
+    # PilotParser, which breaks on/off state detection (all lights report OFF). 0.6.2
+    # is the verified-working version.
+    "pywizlight==0.6.2",
     "python-dotenv>=1.0.0",
     "paho-mqtt>=2.0.0"
 ]
