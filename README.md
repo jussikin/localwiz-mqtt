@@ -95,7 +95,17 @@ LOG_LEVEL=INFO
 
 # How often to rediscover lights (in seconds, default: 300 = 5 minutes)
 DISCOVERY_INTERVAL=300
+
+# Consecutive missed discovery cycles before a light is marked offline (default: 3)
+OFFLINE_AFTER_MISSES=3
 ```
+
+> **Connectivity stickiness:** WiZ discovery uses UDP broadcast, so an occasional
+> reply can be dropped even when a light is present. To avoid flapping, a light is
+> only reported `offline` after `OFFLINE_AFTER_MISSES` consecutive missed discovery
+> cycles (default 3). During the grace period it keeps its last-known state and its
+> `last_seen` timestamp stays at the time it actually last responded. The effective
+> grace window is roughly `DISCOVERY_INTERVAL × OFFLINE_AFTER_MISSES` seconds.
 
 ## MQTT Topics
 

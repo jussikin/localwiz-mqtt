@@ -87,6 +87,8 @@ class LightInfo:
     model: Optional[str] = None
     firmware_version: Optional[str] = None
     connected: bool = True  # Track if light is currently connected
+    missed_count: int = 0  # Consecutive discovery cycles this light was not seen
+    last_seen: Optional[float] = None  # Unix time this light last actually responded
     
     @classmethod
     def from_bulb_state(cls, bulb, state, previous_light=None):
@@ -127,7 +129,9 @@ class LightInfo:
             color=state.get('rgb', (255, 255, 255)) if light_state else None,
             model=model,
             firmware_version=fw_version,
-            connected=True
+            connected=True,
+            missed_count=0,
+            last_seen=time.time()
         )
 
 class MQTTClient:
@@ -397,7 +401,7 @@ class MQTTClient:
                         "model": light.model,
                         "firmware": light.firmware_version,
                         "connected": light.connected,
-                        "last_seen": int(time.time()) if light.connected else None,
+                        "last_seen": int(light.last_seen) if light.last_seen else None,
                         "status": "online" if light.connected else "offline"
                     }
                     
@@ -541,6 +545,9 @@ async def discover_lights(previous_lights: Dict[str, LightInfo] = None) -> List[
     print("Scanning for WiZ lights...")
     # Get broadcast addresses from .env file or use defaults
     broadcast_addresses = get_broadcast_addresses()
+    # A light is only marked offline after this many consecutive missed discovery
+    # cycles, so transient packet drops don't flap it offline.
+    offline_after = max(1, int(os.getenv('OFFLINE_AFTER_MISSES', '3')))
     discovered_lights = []
     current_macs = set()
     
@@ -556,17 +563,12 @@ async def discover_lights(previous_lights: Dict[str, LightInfo] = None) -> List[
             print(f"  Error discovering on {addr}: {e}")
     
     if not bulbs:
-        print("No WiZ lights found on the network.")
-        # Mark all previously discovered lights as disconnected
-        if previous_lights:
-            for mac, light in previous_lights.items():
-                if light.connected:  # Only update if was previously connected
-                    light.connected = False
-                    print(f"Light {mac} is now disconnected")
-                    discovered_lights.append(light)
-        return discovered_lights
-    
-    print(f"\nFound {len(bulbs)} WiZ lights. Getting details...")
+        # No response at all this cycle. Don't return early — fall through so the
+        # stickiness logic below treats every known light as "missed once" rather
+        # than immediately flapping them all offline.
+        print("No WiZ lights responded to discovery this cycle.")
+    else:
+        print(f"\nFound {len(bulbs)} WiZ lights. Getting details...")
     
     # Track which MACs we've found in this discovery
     found_macs = set()
@@ -683,17 +685,29 @@ async def discover_lights(previous_lights: Dict[str, LightInfo] = None) -> List[
         except Exception as e:
             print(f"  Error getting state for bulb {bulb.ip}: {e}")
     
-    # Check for lights that were previously connected but not found in this discovery
+    # Handle lights that were known previously but did not respond this cycle.
+    # A light stays "online" through up to `offline_after` consecutive misses so a
+    # dropped discovery packet doesn't flap it offline; it is only marked offline
+    # once the miss count reaches the threshold. Missing-but-still-online lights are
+    # re-emitted every cycle so their miss counter persists in the tracking dict.
     if previous_lights:
         for mac, light in previous_lights.items():
-            if mac not in found_macs and light.connected:
-                # Only update if the light was previously connected to avoid duplicate updates
+            if mac in found_macs:
+                continue
+            light.missed_count = (light.missed_count or 0) + 1
+            if light.connected and light.missed_count >= offline_after:
+                # Grace period exhausted — now really offline.
                 light.connected = False
-                print(f"Light {mac} is now disconnected")
-                # Add to discovered_lights to ensure the status update is published
+                print(f"Light {mac} is now disconnected (missed {light.missed_count} discovery cycles)")
                 if light not in discovered_lights:
                     discovered_lights.append(light)
-    
+            elif light.connected:
+                # Within grace period — keep reporting it online.
+                print(f"Light {mac} not seen this cycle ({light.missed_count}/{offline_after}); keeping online")
+                if light not in discovered_lights:
+                    discovered_lights.append(light)
+            # Already offline and still missing: leave as-is, don't re-publish.
+
     return discovered_lights
 
 async def control_light(ip, action, **kwargs):
